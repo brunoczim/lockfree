@@ -1,13 +1,13 @@
 [package]
 name = "lockfree"
-version = "0.5.1"
-authors = ["Bruno Corrêa Zimmermann <brunoczim@gmail.com>"]
-description = "This crate provides concurrent data structures and a solution to the ABA problem as an alternative of hazard pointers"
-repository = "https://gitlab.com/bzim/lockfree/"
-keywords = ["concurrency", "lock-free", "atomics", "data-structures"]
-categories = ["concurrency", "data-structures", "algorithms"]
-license = "MIT"
-readme = "README.md"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+loom = ["dep:loom"]
+loom-small-models = ["loom"]
+loom-large-models = ["loom"]
+loom-all-models = ["loom-small-models", "loom-large-models"]
 
 [dependencies]
-owned-alloc = "0.2"
+loom = { version = "0.7.2", optional = true }
