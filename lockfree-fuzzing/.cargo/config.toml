@@ -1,0 +1,2 @@
+[env]
+MIRIFLAGS = "-Zmiri-disable-isolation -Zmiri-env-forward=RUST_BACKTRACE"

@@ -9,7 +9,7 @@ use crate::{
         Arc,
         atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering},
     },
-    util::{atomic_ptr_with_mut, box_as_non_null},
+    util::{LocalBox, atomic_ptr_with_mut},
 };
 
 #[derive(Debug)]
@@ -50,11 +50,11 @@ impl<T> Orphaned<T> {
         mem::forget(retired);
         self.length.store(length, Ordering::Relaxed);
         self.capacity.store(capacity, Ordering::Relaxed);
-        self.pointer.store(pointer, Ordering::Release);
+        self.pointer.store(pointer, Ordering::SeqCst);
     }
 
     pub fn take(&self) -> Option<Vec<NonNull<T>>> {
-        let pointer = self.pointer.swap(null_mut(), Ordering::Acquire);
+        let pointer = self.pointer.swap(null_mut(), Ordering::SeqCst);
         if pointer.is_null() {
             return None;
         }
@@ -86,12 +86,12 @@ impl<T> HpShared<T> {
     fn alloc_record(&self) -> NonNull<ThreadRecord<T>> {
         let mut curr = self.records.load(Ordering::Acquire);
         unsafe {
-            while let Some(mut curr_non_null) = NonNull::new(curr) {
-                let curr_ref = curr_non_null.as_mut();
+            while let Some(curr_non_null) = NonNull::new(curr) {
+                let curr_ref = curr_non_null.as_ref();
                 match curr_ref.active.compare_exchange(
                     false,
                     true,
-                    Ordering::Release,
+                    Ordering::Relaxed,
                     Ordering::Relaxed,
                 ) {
                     Ok(_) => return curr_non_null,
@@ -105,7 +105,7 @@ impl<T> HpShared<T> {
             entries.push(AtomicPtr::new(null_mut()));
         }
 
-        let mut record = Box::new(ThreadRecord {
+        let mut record = LocalBox::new(ThreadRecord {
             next: AtomicPtr::new(null_mut()),
             active: AtomicBool::new(true),
             entries: entries.into_boxed_slice(),
@@ -114,10 +114,10 @@ impl<T> HpShared<T> {
 
         let mut next = self.records.load(Ordering::Acquire);
         loop {
-            atomic_ptr_with_mut(&mut record.as_mut().next, |ptr| *ptr = next);
+            atomic_ptr_with_mut(&mut record.next, |ptr| *ptr = next);
             match self.records.compare_exchange(
                 next,
-                box_as_non_null(&record).as_ptr(),
+                LocalBox::as_non_null(&record).as_ptr(),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
@@ -127,19 +127,17 @@ impl<T> HpShared<T> {
                 },
             }
         }
-        Box::into_non_null(record)
+        LocalBox::into_non_null(record)
     }
 
     fn collect_hazards(&self, dest: &mut Vec<NonNull<T>>) {
         unsafe {
             let mut curr = self.records.load(Ordering::Acquire);
             while let Some(curr_ref) = curr.as_ref() {
-                if curr_ref.active.load(Ordering::Acquire) {
-                    for entry in &curr_ref.entries {
-                        let ptr = entry.load(Ordering::Relaxed);
-                        if let Some(non_null) = NonNull::new(ptr) {
-                            dest.push(non_null);
-                        }
+                for entry in &curr_ref.entries {
+                    let ptr = entry.load(Ordering::SeqCst);
+                    if let Some(non_null) = NonNull::new(ptr) {
+                        dest.push(non_null);
                     }
                 }
                 curr = curr_ref.next.load(Ordering::Acquire);
@@ -164,11 +162,11 @@ impl<T> Drop for HpShared<T> {
     fn drop(&mut self) {
         let mut curr_ptr = self.records.load(Ordering::Acquire);
         while let Some(curr_non_null) = NonNull::new(curr_ptr) {
-            let curr = unsafe { Box::from_non_null(curr_non_null) };
+            let curr = unsafe { LocalBox::from_non_null(curr_non_null) };
             if let Some(orphaned) = curr.orphaned.take() {
                 for non_null in orphaned {
                     unsafe {
-                        non_null.drop_in_place();
+                        LocalBox::from_non_null(non_null);
                     }
                 }
             }
@@ -176,6 +174,9 @@ impl<T> Drop for HpShared<T> {
         }
     }
 }
+
+unsafe impl<T> Send for HpShared<T> where T: Send {}
+unsafe impl<T> Sync for HpShared<T> where T: Send {}
 
 #[derive(Debug)]
 pub struct HpLocal<T> {
@@ -223,13 +224,13 @@ impl<T> HpLocal<T> {
                 .entries
                 .get(index)
                 .ok_or(InvalidHazardIndex)?
-                .store(pointer.cast(), Ordering::Release);
+                .store(pointer, Ordering::SeqCst);
         }
         Ok(())
     }
 
     pub unsafe fn retire(&mut self, ptr: NonNull<T>) {
-        self.retiring.push(ptr.cast());
+        self.retiring.push(ptr);
 
         if self.retiring.len() >= self.shared.config.scan_threshold {
             unsafe {
@@ -246,7 +247,7 @@ impl<T> HpLocal<T> {
                 self.recycled_retiring.push(non_null);
             } else {
                 unsafe {
-                    _ = Box::from_non_null(non_null);
+                    LocalBox::from_non_null(non_null);
                 }
             }
         }
@@ -264,8 +265,8 @@ impl<T> Clone for HpLocal<T> {
 impl<T> Drop for HpLocal<T> {
     fn drop(&mut self) {
         unsafe {
-            for entry in &mut self.record.as_mut().entries {
-                entry.store(null_mut(), Ordering::Relaxed);
+            for entry in &self.record.as_ref().entries {
+                entry.store(null_mut(), Ordering::SeqCst);
             }
         }
         let retiring = mem::take(&mut self.retiring);
@@ -275,7 +276,10 @@ impl<T> Drop for HpLocal<T> {
             }
         }
         unsafe {
-            self.record.as_mut().active.store(false, Ordering::Release);
+            self.record.as_ref().active.store(false, Ordering::Relaxed);
         }
     }
 }
+
+unsafe impl<T> Send for HpLocal<T> where T: Send {}
+unsafe impl<T> Sync for HpLocal<T> where T: Send {}

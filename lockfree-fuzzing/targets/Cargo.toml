@@ -1,0 +1,11 @@
+[package]
+name = "lockfree-fuzzing-targets"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+lockfree-fuzzing-core = { workspace = true }
+lockfree = { workspace = true }
+anyhow = { workspace = true }
+rand = { workspace = true }

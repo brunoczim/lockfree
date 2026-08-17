@@ -10,7 +10,12 @@ use crate::{
         Arc,
         atomic::{AtomicPtr, Ordering},
     },
-    util::{atomic_ptr_with_mut, box_as_non_null, unsafe_cell_with_mut},
+    util::{
+        LocalBox,
+        atomic_ptr_with_mut,
+        unsafe_cell_with_get,
+        unsafe_cell_with_mut,
+    },
 };
 
 #[derive(Debug)]
@@ -41,11 +46,19 @@ impl<T> Drop for StackShared<T> {
             NonNull::new(atomic_ptr_with_mut(&mut self.top, |ptr| *ptr));
 
         while let Some(curr_non_null) = curr_ptr {
-            let curr = unsafe { Box::from_non_null(curr_non_null) };
+            let mut curr = unsafe { LocalBox::from_non_null(curr_non_null) };
+            unsafe {
+                unsafe_cell_with_mut(&mut curr.elem, |ptr| {
+                    ptr.assume_init_drop()
+                })
+            }
             curr_ptr = curr.next;
         }
     }
 }
+
+unsafe impl<T> Send for StackShared<T> where T: Send {}
+unsafe impl<T> Sync for StackShared<T> where T: Send {}
 
 #[derive(Debug)]
 pub struct Stack<T> {
@@ -68,38 +81,43 @@ impl<T> Stack<T> {
     }
 
     pub fn push(&mut self, elem: T) {
-        let mut node = Box::new(Node {
+        let mut node = LocalBox::new(Node {
             elem: UnsafeCell::new(MaybeUninit::new(elem)),
             next: None,
         });
 
-        let mut top = self.shared.top.load(Ordering::Acquire);
+        let mut top = self.shared.top.load(Ordering::Relaxed);
 
         loop {
             node.next = NonNull::new(top);
             match self.shared.top.compare_exchange(
                 top,
-                box_as_non_null(&node).as_ptr(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                LocalBox::as_non_null(&node).as_ptr(),
+                Ordering::SeqCst,
+                Ordering::Relaxed,
             ) {
                 Ok(_) => break,
                 Err(actual) => top = actual,
             }
         }
 
-        _ = Box::into_non_null(node);
+        LocalBox::forget(node);
     }
 
     pub fn pop(&mut self) -> Option<T> {
-        let mut top = self.shared.top.load(Ordering::Acquire);
+        let mut top = self.shared.top.load(Ordering::Relaxed);
 
         loop {
             unsafe {
                 self.hp.set_hazard(0, top);
             }
+            let actual_top = self.shared.top.load(Ordering::SeqCst);
+            if top != actual_top {
+                top = actual_top;
+                continue;
+            }
 
-            let mut top_non_null = NonNull::new(top)?;
+            let top_non_null = NonNull::new(top)?;
             let next = unsafe {
                 top_non_null
                     .as_ref()
@@ -109,15 +127,15 @@ impl<T> Stack<T> {
             match self.shared.top.compare_exchange(
                 top,
                 next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
             ) {
                 Ok(_) => unsafe {
-                    self.hp.set_hazard(0, null_mut());
-                    let data = unsafe_cell_with_mut(
-                        &mut top_non_null.as_mut().elem,
-                        |ptr| ptr.assume_init_read(),
+                    let data = unsafe_cell_with_get(
+                        &top_non_null.as_ref().elem,
+                        |ptr| (*ptr).assume_init_read(),
                     );
+                    self.hp.set_hazard(0, null_mut());
                     self.hp.retire(top_non_null);
                     break Some(data);
                 },
@@ -133,8 +151,99 @@ impl<T> Clone for Stack<T> {
     }
 }
 
+unsafe impl<T> Send for Stack<T> where T: Send {}
+unsafe impl<T> Sync for Stack<T> where T: Send {}
+
+#[cfg(test)]
+mod test {
+    use crate::collections::stack::linked::hp::Stack;
+
+    #[test]
+    fn empty_pops_none() {
+        let mut stack = Stack::<i32>::new();
+        assert_eq!(stack.pop(), None);
+    }
+
+    #[test]
+    fn empty_pops_none_multi() {
+        let stack_0 = Stack::<i32>::new();
+        let mut stack_1 = stack_0.clone();
+        assert_eq!(stack_1.pop(), None);
+    }
+
+    #[test]
+    fn push_pop_is_some() {
+        let mut stack = Stack::<i32>::new();
+        stack.push(31);
+        assert_eq!(stack.pop(), Some(31));
+    }
+
+    #[test]
+    fn push_pop_is_some_multi() {
+        let mut stack_0 = Stack::<i32>::new();
+        let mut stack_1 = stack_0.clone();
+        stack_0.push(31);
+        assert_eq!(stack_1.pop(), Some(31));
+    }
+
+    #[test]
+    fn push_pop_pop_is_none() {
+        let mut stack = Stack::<i32>::new();
+        stack.push(31);
+        assert_eq!(stack.pop(), Some(31));
+        assert_eq!(stack.pop(), None);
+    }
+
+    #[test]
+    fn push_pop_pop_is_none_multi() {
+        let mut stack_0 = Stack::<i32>::new();
+        let mut stack_1 = stack_0.clone();
+        stack_0.push(31);
+        assert_eq!(stack_1.pop(), Some(31));
+        assert_eq!(stack_0.pop(), None);
+        assert_eq!(stack_1.pop(), None);
+    }
+
+    #[test]
+    fn multiple_push_pops_order() {
+        let mut stack = Stack::<i32>::new();
+        stack.push(31);
+        stack.push(295);
+        assert_eq!(stack.pop(), Some(295));
+        assert_eq!(stack.pop(), Some(31));
+        assert_eq!(stack.pop(), None);
+        stack.push(123);
+        stack.push(234);
+        assert_eq!(stack.pop(), Some(234));
+        stack.push(96);
+        assert_eq!(stack.pop(), Some(96));
+        assert_eq!(stack.pop(), Some(123));
+        assert_eq!(stack.pop(), None);
+    }
+
+    #[test]
+    fn multiple_push_pops_order_multi() {
+        let mut stack_0 = Stack::<i32>::new();
+        let mut stack_1 = stack_0.clone();
+        stack_0.push(31);
+        stack_1.push(295);
+        assert_eq!(stack_0.pop(), Some(295));
+        assert_eq!(stack_1.pop(), Some(31));
+        assert_eq!(stack_1.pop(), None);
+        assert_eq!(stack_0.pop(), None);
+        stack_1.push(123);
+        stack_0.push(234);
+        assert_eq!(stack_0.pop(), Some(234));
+        stack_1.push(96);
+        assert_eq!(stack_0.pop(), Some(96));
+        assert_eq!(stack_1.pop(), Some(123));
+        assert_eq!(stack_1.pop(), None);
+        assert_eq!(stack_0.pop(), None);
+    }
+}
+
 #[cfg(all(test, feature = "loom"))]
-mod loom_test_small {
+mod loom_test {
     #[cfg(all(feature = "loom-small-models"))]
     mod small {
 

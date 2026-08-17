@@ -1,0 +1,18 @@
+[package]
+name = "lockfree-fuzzing-runner"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+lockfree-fuzzing-core = { workspace = true }
+anyhow = { workspace = true }
+rand = { workspace = true }
+clap = { version = "4.6.6", features = ["derive"] }
+tokio = { version = "1.53.1", features = [
+    "rt-multi-thread",
+    "signal",
+    "process",
+    "macros",
+    "io-util",
+] }

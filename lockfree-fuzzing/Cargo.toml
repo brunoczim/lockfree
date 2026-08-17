@@ -1,0 +1,16 @@
+[workspace]
+members = ["core",
+    "runner",
+    "targets",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+lockfree = { path = "../" }
+anyhow = "1.0.104"
+rand = "0.10.2"
+lockfree-fuzzing-core = { path = "core" }
